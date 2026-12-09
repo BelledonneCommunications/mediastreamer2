@@ -19,6 +19,7 @@
  */
 
 #include <bctoolbox/defs.h>
+#include <bctoolbox/vfs.h>
 
 #include "mediastreamer2/dtmfgen.h"
 #include "mediastreamer2/mediastream.h"
@@ -539,6 +540,239 @@ static void dtmfgen_filerec_fileplay_tonedet(void) {
 	free(recorded_file);
 }
 
+static void check_recorder_file_format(MSFilter *recorder, const char *prefix, const char *suffix, bool_t wave) {
+	char *filename = ms_tester_get_random_filename(prefix, suffix);
+	char *path = bc_tester_file(filename);
+	unlink(path);
+
+	if (BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) == 0)) {
+		BC_ASSERT_EQUAL(ms_filter_call_method_noarg(recorder, MS_FILE_REC_CLOSE), 0, int, "%d");
+		bctbx_vfs_file_t *file = bctbx_file_open(bctbx_vfs_get_default(), path, "r");
+		if (BC_ASSERT_PTR_NOT_NULL(file)) {
+			if (wave) {
+				char header[12];
+				if (BC_ASSERT_TRUE(bctbx_file_read2(file, header, sizeof(header)) == (ssize_t)sizeof(header))) {
+					BC_ASSERT_TRUE(memcmp(header, "RIFF", 4) == 0);
+					BC_ASSERT_TRUE(memcmp(header + 8, "WAVE", 4) == 0);
+				}
+			} else {
+				BC_ASSERT_TRUE(bctbx_file_size(file) == 0);
+			}
+			bctbx_file_close(file);
+		}
+	}
+
+	unlink(path);
+	bctbx_free(path);
+	bctbx_free(filename);
+}
+
+static void recorder_file_format_follows_filename_suffix(void) {
+	MSFilter *recorder = ms_factory_create_filter(msFactory, MS_FILE_REC_ID);
+	if (!BC_ASSERT_PTR_NOT_NULL(recorder)) return;
+
+	check_recorder_file_format(recorder, "file-recorder.wav-", ".pcm", FALSE);
+	check_recorder_file_format(recorder, "file-recorder.wav-", ".wav", TRUE);
+	check_recorder_file_format(recorder, "file-recorder-", ".wav", TRUE);
+	check_recorder_file_format(recorder, "file-recorder.wav-", ".pcm", FALSE);
+	ms_filter_destroy(recorder);
+}
+
+static uint32_t recorder_read_le32(const uint8_t *bytes) {
+	return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+static void recorder_queue_pcm(MSFilter *recorder, uint8_t byte, size_t count) {
+	mblk_t *frame = allocb(count, 0);
+	memset(frame->b_wptr, byte, count);
+	frame->b_wptr += count;
+	ms_queue_put(recorder->inputs[0], frame);
+	ms_filter_process(recorder);
+}
+
+static void recorder_preserves_samples(bool_t wave, bool_t explicit_close, bool_t append, const char *reopen_suffix) {
+	char *filename = ms_tester_get_random_filename("file-recorder.wav-path-", wave ? ".wav" : ".pcm");
+	char *path = bc_tester_file(filename);
+	MSFilter *player = ms_factory_create_filter(msFactory, MS_FILE_PLAYER_ID);
+	MSFilter *recorder = ms_factory_create_filter(msFactory, MS_FILE_REC_ID);
+	bool_t linked = FALSE;
+
+	unlink(path);
+	if (!BC_ASSERT_PTR_NOT_NULL(player) || !BC_ASSERT_PTR_NOT_NULL(recorder)) goto end;
+	linked = ms_filter_link(player, 0, recorder, 0) == 0;
+	if (!BC_ASSERT_TRUE(linked)) goto end;
+	if (!BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) == 0)) goto end;
+	if (!BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_START) == 0)) goto end;
+	recorder_queue_pcm(recorder, 0x12, 64);
+	BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_STOP) == 0);
+	recorder_queue_pcm(recorder, 0xff, 64);
+	BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_START) == 0);
+	recorder_queue_pcm(recorder, 0x34, 64);
+	if (explicit_close) BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_CLOSE) == 0);
+	if (append) {
+		if (reopen_suffix) {
+			char *reopen_name = ms_tester_get_random_filename("file-recorder-", reopen_suffix);
+			char *reopen_path = bc_tester_file(reopen_name);
+			bctbx_free(reopen_name);
+			if (!BC_ASSERT_TRUE(rename(path, reopen_path) == 0)) {
+				bctbx_free(reopen_path);
+				goto end;
+			}
+			bctbx_free(path);
+			path = reopen_path;
+		}
+		if (!BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) == 0)) goto end;
+		if (!BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_START) == 0)) goto end;
+		recorder_queue_pcm(recorder, 0x56, 64);
+		BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_CLOSE) == 0);
+	}
+
+	ms_filter_unlink(player, 0, recorder, 0);
+	linked = FALSE;
+	ms_filter_destroy(recorder);
+	recorder = NULL;
+
+	bctbx_vfs_file_t *file = bctbx_file_open(bctbx_vfs_get_default(), path, "r");
+	if (BC_ASSERT_PTR_NOT_NULL(file)) {
+		const size_t header_size = wave ? 44 : 0;
+		const size_t expected_size = append ? 192 : 128;
+		uint8_t data[44 + 192];
+		uint8_t expected[192];
+		memset(expected, 0x12, 64);
+		memset(expected + 64, 0x34, 64);
+		memset(expected + 128, 0x56, 64);
+		BC_ASSERT_TRUE(bctbx_file_size(file) == (ssize_t)(header_size + expected_size));
+		if (BC_ASSERT_TRUE(bctbx_file_read2(file, data, header_size + expected_size) ==
+		                   (ssize_t)(header_size + expected_size))) {
+			if (wave) {
+				BC_ASSERT_TRUE(memcmp(data, "RIFF", 4) == 0);
+				BC_ASSERT_TRUE(memcmp(data + 8, "WAVE", 4) == 0);
+				BC_ASSERT_TRUE(memcmp(data + 36, "data", 4) == 0);
+				BC_ASSERT_TRUE(recorder_read_le32(data + 4) == header_size + expected_size - 8);
+				BC_ASSERT_TRUE(recorder_read_le32(data + 40) == expected_size);
+			}
+			BC_ASSERT_TRUE(memcmp(data + header_size, expected, expected_size) == 0);
+		}
+		bctbx_file_close(file);
+	}
+end:
+	if (linked) ms_filter_unlink(player, 0, recorder, 0);
+	if (recorder) ms_filter_destroy(recorder);
+	if (player) ms_filter_destroy(player);
+	unlink(path);
+	bctbx_free(path);
+	bctbx_free(filename);
+}
+
+static void recorder_finalizes_riff_on_close(void) {
+	recorder_preserves_samples(TRUE, TRUE, FALSE, NULL);
+}
+
+static void recorder_finalizes_riff_on_destroy(void) {
+	recorder_preserves_samples(TRUE, FALSE, FALSE, NULL);
+}
+
+static void recorder_raw_pcm_unchanged(void) {
+	recorder_preserves_samples(FALSE, TRUE, FALSE, NULL);
+}
+
+static void recorder_append_canonical_riff(void) {
+	recorder_preserves_samples(TRUE, TRUE, TRUE, NULL);
+}
+
+static void recorder_append_wav_with_pcm_suffix(void) {
+	recorder_preserves_samples(TRUE, TRUE, TRUE, ".pcm");
+}
+
+static void check_recorder_rejects_malformed_wav(bool_t write_only) {
+	const char original[96] = "preserve these original non-WAV bytes";
+	char observed[sizeof(original)];
+	MSFilter *recorder = ms_factory_create_filter(msFactory, MS_FILE_REC_ID);
+	if (!BC_ASSERT_PTR_NOT_NULL(recorder)) return;
+
+	char *name = ms_tester_get_random_filename("malformed-recording-", ".wav");
+	char *path = bc_tester_file(name);
+	FILE *seed = fopen(path, "wb");
+	if (BC_ASSERT_PTR_NOT_NULL(seed)) {
+		BC_ASSERT_TRUE(fwrite(original, 1, sizeof(original), seed) == sizeof(original));
+		fclose(seed);
+#ifndef _WIN32
+		if (write_only) BC_ASSERT_EQUAL(chmod(path, S_IWUSR), 0, int, "%d");
+#endif
+		BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) < 0);
+#ifndef _WIN32
+		if (write_only) BC_ASSERT_EQUAL(chmod(path, S_IRUSR | S_IWUSR), 0, int, "%d");
+#endif
+		ms_filter_destroy(recorder);
+		recorder = NULL;
+		FILE *file = fopen(path, "rb");
+		if (BC_ASSERT_PTR_NOT_NULL(file)) {
+			BC_ASSERT_TRUE(fread(observed, 1, sizeof(observed), file) == sizeof(observed));
+			BC_ASSERT_TRUE(memcmp(observed, original, sizeof(original)) == 0);
+			BC_ASSERT_TRUE(fgetc(file) == EOF);
+			fclose(file);
+		}
+	}
+	if (recorder) ms_filter_destroy(recorder);
+	unlink(path);
+	bctbx_free(path);
+	bctbx_free(name);
+}
+
+static void recorder_rejects_malformed_wav(void) {
+	check_recorder_rejects_malformed_wav(FALSE);
+#ifndef _WIN32
+	check_recorder_rejects_malformed_wav(TRUE);
+#endif
+}
+
+static void check_recorder_preserves_extra_chunk_wav(const char *suffix, bool_t trailing_chunk) {
+	const char header[] = "RIFF\x42\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0"
+	                      "\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0";
+	const char list[] = "LIST\x0e\0\0\0INFOINAM\x02\0\0\0x\0";
+	const char data[] = "data\x08\0\0\0\x01\x02\x03\x04\x05\x06\x07\x08";
+	char original[sizeof(header) + sizeof(list) + sizeof(data) - 3];
+	char observed[sizeof(original)];
+	const char *first = trailing_chunk ? data : list;
+	const char *second = trailing_chunk ? list : data;
+	size_t first_size = trailing_chunk ? sizeof(data) - 1 : sizeof(list) - 1;
+	size_t second_size = trailing_chunk ? sizeof(list) - 1 : sizeof(data) - 1;
+	memcpy(original, header, sizeof(header) - 1);
+	memcpy(original + sizeof(header) - 1, first, first_size);
+	memcpy(original + sizeof(header) - 1 + first_size, second, second_size);
+
+	MSFilter *recorder = ms_factory_create_filter(msFactory, MS_FILE_REC_ID);
+	if (!BC_ASSERT_PTR_NOT_NULL(recorder)) return;
+
+	char *name = ms_tester_get_random_filename("file-recorder-extra-chunk-", suffix);
+	char *path = bc_tester_file(name);
+	FILE *seed = fopen(path, "wb");
+	if (BC_ASSERT_PTR_NOT_NULL(seed)) {
+		BC_ASSERT_TRUE(fwrite(original, 1, sizeof(original), seed) == sizeof(original));
+		fclose(seed);
+		BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) < 0);
+		ms_filter_destroy(recorder);
+		recorder = NULL;
+		FILE *file = fopen(path, "rb");
+		if (BC_ASSERT_PTR_NOT_NULL(file)) {
+			BC_ASSERT_TRUE(fread(observed, 1, sizeof(observed), file) == sizeof(observed));
+			BC_ASSERT_TRUE(memcmp(observed, original, sizeof(original)) == 0);
+			BC_ASSERT_TRUE(fgetc(file) == EOF);
+			fclose(file);
+		}
+	}
+	if (recorder) ms_filter_destroy(recorder);
+	unlink(path);
+	bctbx_free(path);
+	bctbx_free(name);
+}
+
+static void recorder_preserves_wav_with_extra_chunks(void) {
+	check_recorder_preserves_extra_chunk_wav(".wav", FALSE);
+	check_recorder_preserves_extra_chunk_wav(".pcm", FALSE);
+	check_recorder_preserves_extra_chunk_wav(".wav", TRUE);
+}
+
 #define SOUND_TEST_1 "sounds/hello8000.wav"
 #define SOUND_TEST_2 "sounds/arpeggio_8000_mono.wav"
 #define RECORD_SOUND "mixed_file-"
@@ -711,6 +945,16 @@ test_t basic_audio_tests[] = {TEST_ONE_TAG("silence detection 48000", silence_de
 #endif
                               TEST_NO_TAG("dtmfgen-enc-rtp-dec-tonedet", dtmfgen_enc_rtp_dec_tonedet),
                               TEST_NO_TAG("dtmfgen-filerec-fileplay-tonedet", dtmfgen_filerec_fileplay_tonedet),
+                              TEST_NO_TAG("Recorder file format follows filename suffix",
+                                          recorder_file_format_follows_filename_suffix),
+                              TEST_NO_TAG("Recorder finalizes RIFF on close", recorder_finalizes_riff_on_close),
+                              TEST_NO_TAG("Recorder finalizes RIFF on destroy", recorder_finalizes_riff_on_destroy),
+                              TEST_NO_TAG("Recorder raw PCM unchanged", recorder_raw_pcm_unchanged),
+		                      TEST_NO_TAG("Recorder appends canonical WAV", recorder_append_canonical_riff),
+                              TEST_NO_TAG("Recorder appends WAV with PCM suffix", recorder_append_wav_with_pcm_suffix),
+		                      TEST_NO_TAG("Recorder rejects malformed WAV", recorder_rejects_malformed_wav),
+                              TEST_NO_TAG("Recorder preserves WAV with extra chunks",
+                                          recorder_preserves_wav_with_extra_chunks),
                               TEST_NO_TAG("Mix two mono files into one stereo file", two_mono_into_one_stereo),
                               TEST_NO_TAG("Mix two mono files into one stereo file with unsynchronized inputs",
                                           two_mono_into_one_stereo_with_unsynchronized_inputs),
