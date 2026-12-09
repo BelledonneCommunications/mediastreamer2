@@ -127,6 +127,7 @@ static int rec_open(MSFilter *f, void *arg) {
 	const size_t filename_len = strlen(filename);
 	const size_t suffix_len = sizeof(".wav") - 1;
 	int flags;
+	bool_t existing_wav = FALSE;
 	ssize_t fsize;
 
 	if (s->fp) rec_close(f, NULL);
@@ -138,15 +139,24 @@ static int rec_open(MSFilter *f, void *arg) {
 		if (rec_get_length(filename, &s->size) > 0) {
 			ms_message("Opening wav file in append mode, current data size is %i", s->size);
 			s->is_wav = TRUE;
+			existing_wav = TRUE;
 		}
 	} else {
-		flags = O_WRONLY | O_CREAT | O_TRUNC | O_BINARY;
+		flags = O_WRONLY | O_CREAT | O_BINARY;
+		if (!s->is_wav) flags |= O_TRUNC;
 		s->size = 0;
 	}
 
 	s->fp = bctbx_file_open2(bctbx_vfs_get_default(), filename, flags);
 	if (s->fp == NULL) {
 		ms_warning("Cannot open %s: %s", filename, strerror(errno));
+		return -1;
+	}
+
+	if (s->is_wav && !existing_wav && bctbx_file_size(s->fp) != 0) {
+		ms_error("Cannot record to a non-empty file without a valid WAV header.");
+		bctbx_file_close(s->fp);
+		s->fp = NULL;
 		return -1;
 	}
 
