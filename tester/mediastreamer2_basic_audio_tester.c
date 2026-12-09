@@ -726,6 +726,53 @@ static void recorder_rejects_malformed_wav(void) {
 #endif
 }
 
+static void check_recorder_preserves_extra_chunk_wav(const char *suffix, bool_t trailing_chunk) {
+	const char header[] = "RIFF\x42\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0"
+	                      "\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0";
+	const char list[] = "LIST\x0e\0\0\0INFOINAM\x02\0\0\0x\0";
+	const char data[] = "data\x08\0\0\0\x01\x02\x03\x04\x05\x06\x07\x08";
+	char original[sizeof(header) + sizeof(list) + sizeof(data) - 3];
+	char observed[sizeof(original)];
+	const char *first = trailing_chunk ? data : list;
+	const char *second = trailing_chunk ? list : data;
+	size_t first_size = trailing_chunk ? sizeof(data) - 1 : sizeof(list) - 1;
+	size_t second_size = trailing_chunk ? sizeof(list) - 1 : sizeof(data) - 1;
+	memcpy(original, header, sizeof(header) - 1);
+	memcpy(original + sizeof(header) - 1, first, first_size);
+	memcpy(original + sizeof(header) - 1 + first_size, second, second_size);
+
+	MSFilter *recorder = ms_factory_create_filter(msFactory, MS_FILE_REC_ID);
+	if (!BC_ASSERT_PTR_NOT_NULL(recorder)) return;
+
+	char *name = ms_tester_get_random_filename("file-recorder-extra-chunk-", suffix);
+	char *path = bc_tester_file(name);
+	FILE *seed = fopen(path, "wb");
+	if (BC_ASSERT_PTR_NOT_NULL(seed)) {
+		BC_ASSERT_TRUE(fwrite(original, 1, sizeof(original), seed) == sizeof(original));
+		fclose(seed);
+		BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) < 0);
+		ms_filter_destroy(recorder);
+		recorder = NULL;
+		FILE *file = fopen(path, "rb");
+		if (BC_ASSERT_PTR_NOT_NULL(file)) {
+			BC_ASSERT_TRUE(fread(observed, 1, sizeof(observed), file) == sizeof(observed));
+			BC_ASSERT_TRUE(memcmp(observed, original, sizeof(original)) == 0);
+			BC_ASSERT_TRUE(fgetc(file) == EOF);
+			fclose(file);
+		}
+	}
+	if (recorder) ms_filter_destroy(recorder);
+	unlink(path);
+	bctbx_free(path);
+	bctbx_free(name);
+}
+
+static void recorder_preserves_wav_with_extra_chunks(void) {
+	check_recorder_preserves_extra_chunk_wav(".wav", FALSE);
+	check_recorder_preserves_extra_chunk_wav(".pcm", FALSE);
+	check_recorder_preserves_extra_chunk_wav(".wav", TRUE);
+}
+
 #define SOUND_TEST_1 "sounds/hello8000.wav"
 #define SOUND_TEST_2 "sounds/arpeggio_8000_mono.wav"
 #define RECORD_SOUND "mixed_file-"
@@ -906,6 +953,8 @@ test_t basic_audio_tests[] = {TEST_ONE_TAG("silence detection 48000", silence_de
 		                      TEST_NO_TAG("Recorder appends canonical WAV", recorder_append_canonical_riff),
                               TEST_NO_TAG("Recorder appends WAV with PCM suffix", recorder_append_wav_with_pcm_suffix),
 		                      TEST_NO_TAG("Recorder rejects malformed WAV", recorder_rejects_malformed_wav),
+                              TEST_NO_TAG("Recorder preserves WAV with extra chunks",
+                                          recorder_preserves_wav_with_extra_chunks),
                               TEST_NO_TAG("Mix two mono files into one stereo file", two_mono_into_one_stereo),
                               TEST_NO_TAG("Mix two mono files into one stereo file with unsynchronized inputs",
                                           two_mono_into_one_stereo_with_unsynchronized_inputs),

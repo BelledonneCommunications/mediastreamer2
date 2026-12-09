@@ -28,6 +28,7 @@
 #include "mediastreamer2/msfilerec.h"
 #include "waveheader.h"
 #include <bctoolbox/vfs.h>
+#include <limits.h>
 
 #include "fd_portab.h" // keep this include at the last of the inclusion sequence!
 
@@ -106,19 +107,40 @@ static void rec_process(MSFilter *f) {
 	ms_mutex_unlock(&f->lock);
 }
 
-static int rec_get_length(const char *file, int *length) {
+typedef enum {
+	REC_NOT_WAV,
+	REC_APPEND_WAV,
+	REC_UNSUPPORTED_WAV
+} RecAppendFormat;
+
+static RecAppendFormat rec_get_append_format(const char *file, int *length) {
 	wave_header_t header;
 	bctbx_vfs_file_t *fp = bctbx_file_open2(bctbx_vfs_get_default(), file, O_RDONLY | O_BINARY);
-	int ret;
-	if (!fp) return -1;
-	ret = ms_read_wav_header_from_fp(&header, fp);
+	*length = 0;
+	if (!fp) return REC_NOT_WAV;
+	ssize_t read_size = bctbx_file_read2(fp, &header, sizeof(header));
+	ssize_t file_size = bctbx_file_size(fp);
 	bctbx_file_close(fp);
-	if (ret > 0) {
-		*length = le_uint32(header.data_chunk.len);
-	} else {
-		*length = 0;
+
+	if (read_size < (ssize_t)sizeof(header.riff_chunk) || memcmp(header.riff_chunk.riff, "RIFF", 4) != 0 ||
+	    memcmp(header.riff_chunk.wave, "WAVE", 4) != 0) {
+		return REC_NOT_WAV;
 	}
-	return ret;
+
+	/* Closing rewrites a fixed PCM16 header, so append only to the layout we can preserve. */
+	if (read_size != (ssize_t)sizeof(header) || memcmp(header.format_chunk.fmt, "fmt ", 4) != 0 ||
+	    le_uint32(header.format_chunk.len) != 16 || le_uint16(header.format_chunk.type) != 0x1 ||
+	    le_uint16(header.format_chunk.bitpspl) != 16 || memcmp(header.data_chunk.data, "data", 4) != 0) {
+		return REC_UNSUPPORTED_WAV;
+	}
+
+	uint32_t data_size = le_uint32(header.data_chunk.len);
+	if (data_size > INT_MAX - sizeof(header) || file_size < (ssize_t)sizeof(header) ||
+	    (uint64_t)file_size - sizeof(header) != data_size) {
+		return REC_UNSUPPORTED_WAV;
+	}
+	*length = (int)data_size;
+	return REC_APPEND_WAV;
 }
 
 static int rec_open(MSFilter *f, void *arg) {
@@ -136,7 +158,12 @@ static int rec_open(MSFilter *f, void *arg) {
 
 	if (access(filename, R_OK | W_OK) == 0) {
 		flags = O_WRONLY | O_BINARY;
-		if (rec_get_length(filename, &s->size) > 0) {
+		RecAppendFormat append_format = rec_get_append_format(filename, &s->size);
+		if (append_format == REC_UNSUPPORTED_WAV) {
+			ms_error("Cannot append to an existing WAV with an unsupported layout.");
+			return -1;
+		}
+		if (append_format == REC_APPEND_WAV) {
 			ms_message("Opening wav file in append mode, current data size is %i", s->size);
 			s->is_wav = TRUE;
 			existing_wav = TRUE;
