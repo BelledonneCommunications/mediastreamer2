@@ -110,17 +110,22 @@ static void rec_process(MSFilter *f) {
 typedef enum {
 	REC_NOT_WAV,
 	REC_APPEND_WAV,
-	REC_UNSUPPORTED_WAV
+	REC_UNSUPPORTED_WAV,
+	REC_INSPECTION_FAILED
 } RecAppendFormat;
 
 static RecAppendFormat rec_get_append_format(const char *file, int *length) {
 	wave_header_t header;
 	bctbx_vfs_file_t *fp = bctbx_file_open2(bctbx_vfs_get_default(), file, O_RDONLY | O_BINARY);
 	*length = 0;
-	if (!fp) return REC_NOT_WAV;
-	ssize_t read_size = bctbx_file_read2(fp, &header, sizeof(header));
+	if (!fp) return REC_INSPECTION_FAILED;
 	ssize_t file_size = bctbx_file_size(fp);
+	ssize_t read_size = bctbx_file_read(fp, &header, sizeof(header), 0);
 	bctbx_file_close(fp);
+	if (file_size < 0 || read_size < 0) return REC_INSPECTION_FAILED;
+
+	ssize_t expected_read = file_size < (ssize_t)sizeof(header) ? file_size : (ssize_t)sizeof(header);
+	if (read_size != expected_read) return REC_INSPECTION_FAILED;
 
 	if (read_size < (ssize_t)sizeof(header.riff_chunk) || memcmp(header.riff_chunk.riff, "RIFF", 4) != 0 ||
 	    memcmp(header.riff_chunk.wave, "WAVE", 4) != 0) {
@@ -156,9 +161,13 @@ static int rec_open(MSFilter *f, void *arg) {
 
 	s->is_wav = filename_len >= suffix_len && strcmp(filename + filename_len - suffix_len, ".wav") == 0;
 
-	if (access(filename, R_OK | W_OK) == 0) {
+	if (access(filename, F_OK) == 0) {
 		flags = O_WRONLY | O_BINARY;
 		RecAppendFormat append_format = rec_get_append_format(filename, &s->size);
+		if (append_format == REC_INSPECTION_FAILED) {
+			ms_error("Cannot inspect the existing recording.");
+			return -1;
+		}
 		if (append_format == REC_UNSUPPORTED_WAV) {
 			ms_error("Cannot append to an existing WAV with an unsupported layout.");
 			return -1;
@@ -168,10 +177,12 @@ static int rec_open(MSFilter *f, void *arg) {
 			s->is_wav = TRUE;
 			existing_wav = TRUE;
 		}
-	} else {
-		flags = O_WRONLY | O_CREAT | O_BINARY;
-		if (!s->is_wav) flags |= O_TRUNC;
+	} else if (errno == ENOENT) {
+		flags = O_WRONLY | O_CREAT | O_EXCL | O_BINARY;
 		s->size = 0;
+	} else {
+		ms_error("Cannot check whether the recording exists: %s", strerror(errno));
+		return -1;
 	}
 
 	s->fp = bctbx_file_open2(bctbx_vfs_get_default(), filename, flags);
@@ -180,28 +191,23 @@ static int rec_open(MSFilter *f, void *arg) {
 		return -1;
 	}
 
-	if (s->is_wav && !existing_wav && bctbx_file_size(s->fp) != 0) {
-		ms_error("Cannot record to a non-empty file without a valid WAV header.");
-		bctbx_file_close(s->fp);
-		s->fp = NULL;
-		return -1;
-	}
-
-	if (s->is_wav && s->size == 0) {
-		/* Writes begin after the header, which is finalized when the recorder closes. */
-		if (bctbx_file_seek(s->fp, sizeof(wave_header_t), SEEK_SET) == BCTBX_VFS_ERROR) {
-			ms_error("Could not reserve space for the WAV header.");
-			bctbx_file_close(s->fp);
-			s->fp = NULL;
-			return -1;
+	if (s->is_wav) {
+		fsize = bctbx_file_size(s->fp);
+		if (fsize < 0) {
+			ms_error("Cannot determine the writable WAV file size.");
+			goto fail;
 		}
-	} else if (s->size > 0) {
-		if ((fsize = bctbx_file_size(s->fp)) != BCTBX_VFS_ERROR) {
-			if (bctbx_file_seek(s->fp, (off_t)fsize, SEEK_SET) == BCTBX_VFS_ERROR) {
-				int err = errno;
-				ms_error("Could not lseek to end of file: %s", strerror(err));
-			}
-		} else ms_error("fstat() failed: %s", strerror(errno));
+		if ((!existing_wav && fsize != 0) ||
+		    (existing_wav && fsize != (ssize_t)sizeof(wave_header_t) + s->size)) {
+			ms_error("The writable WAV layout does not match the inspected file.");
+			goto fail;
+		}
+		/* For a new WAV, reserve space before the first PCM write. */
+		off_t offset = existing_wav ? (off_t)fsize : (off_t)sizeof(wave_header_t);
+		if (bctbx_file_seek(s->fp, offset, SEEK_SET) != offset) {
+			ms_error("Cannot seek to the WAV recording position.");
+			goto fail;
+		}
 	}
 	ms_message("MSFileRec: recording into %s", filename);
 	s->writer = ms_async_writer_new(s->fp);
@@ -209,6 +215,11 @@ static int rec_open(MSFilter *f, void *arg) {
 	s->state = MSRecorderPaused;
 	ms_mutex_unlock(&f->lock);
 	return 0;
+
+fail:
+	bctbx_file_close(s->fp);
+	s->fp = NULL;
+	return -1;
 }
 
 static int rec_start(MSFilter *f, BCTBX_UNUSED(void *arg)) {
