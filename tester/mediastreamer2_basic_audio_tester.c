@@ -19,6 +19,7 @@
  */
 
 #include <bctoolbox/defs.h>
+#include <bctoolbox/vfs.h>
 
 #include "mediastreamer2/dtmfgen.h"
 #include "mediastreamer2/mediastream.h"
@@ -539,6 +540,44 @@ static void dtmfgen_filerec_fileplay_tonedet(void) {
 	free(recorded_file);
 }
 
+static void check_recorder_file_format(MSFilter *recorder, const char *prefix, const char *suffix, bool_t wave) {
+	char *filename = ms_tester_get_random_filename(prefix, suffix);
+	char *path = bc_tester_file(filename);
+	unlink(path);
+
+	if (BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) == 0)) {
+		BC_ASSERT_EQUAL(ms_filter_call_method_noarg(recorder, MS_FILE_REC_CLOSE), 0, int, "%d");
+		bctbx_vfs_file_t *file = bctbx_file_open(bctbx_vfs_get_default(), path, "r");
+		if (BC_ASSERT_PTR_NOT_NULL(file)) {
+			if (wave) {
+				char header[12];
+				if (BC_ASSERT_TRUE(bctbx_file_read2(file, header, sizeof(header)) == (ssize_t)sizeof(header))) {
+					BC_ASSERT_TRUE(memcmp(header, "RIFF", 4) == 0);
+					BC_ASSERT_TRUE(memcmp(header + 8, "WAVE", 4) == 0);
+				}
+			} else {
+				BC_ASSERT_TRUE(bctbx_file_size(file) == 0);
+			}
+			bctbx_file_close(file);
+		}
+	}
+
+	unlink(path);
+	bctbx_free(path);
+	bctbx_free(filename);
+}
+
+static void recorder_file_format_follows_filename_suffix(void) {
+	MSFilter *recorder = ms_factory_create_filter(msFactory, MS_FILE_REC_ID);
+	if (!BC_ASSERT_PTR_NOT_NULL(recorder)) return;
+
+	check_recorder_file_format(recorder, "file-recorder.wav-", ".pcm", FALSE);
+	check_recorder_file_format(recorder, "file-recorder.wav-", ".wav", TRUE);
+	check_recorder_file_format(recorder, "file-recorder-", ".wav", TRUE);
+	check_recorder_file_format(recorder, "file-recorder.wav-", ".pcm", FALSE);
+	ms_filter_destroy(recorder);
+}
+
 #define SOUND_TEST_1 "sounds/hello8000.wav"
 #define SOUND_TEST_2 "sounds/arpeggio_8000_mono.wav"
 #define RECORD_SOUND "mixed_file-"
@@ -711,6 +750,8 @@ test_t basic_audio_tests[] = {TEST_ONE_TAG("silence detection 48000", silence_de
 #endif
                               TEST_NO_TAG("dtmfgen-enc-rtp-dec-tonedet", dtmfgen_enc_rtp_dec_tonedet),
                               TEST_NO_TAG("dtmfgen-filerec-fileplay-tonedet", dtmfgen_filerec_fileplay_tonedet),
+                              TEST_NO_TAG("Recorder file format follows filename suffix",
+                                          recorder_file_format_follows_filename_suffix),
                               TEST_NO_TAG("Mix two mono files into one stereo file", two_mono_into_one_stereo),
                               TEST_NO_TAG("Mix two mono files into one stereo file with unsynchronized inputs",
                                           two_mono_into_one_stereo_with_unsynchronized_inputs),

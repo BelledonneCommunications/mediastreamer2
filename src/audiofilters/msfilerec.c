@@ -124,14 +124,14 @@ static int rec_get_length(const char *file, int *length) {
 static int rec_open(MSFilter *f, void *arg) {
 	RecState *s = (RecState *)f->data;
 	const char *filename = (const char *)arg;
+	const size_t filename_len = strlen(filename);
+	const size_t suffix_len = sizeof(".wav") - 1;
 	int flags;
 	ssize_t fsize;
 
 	if (s->fp) rec_close(f, NULL);
 
-	if (strstr(filename, ".wav") == filename + strlen(filename) - 4) {
-		s->is_wav = TRUE;
-	}
+	s->is_wav = filename_len >= suffix_len && strcmp(filename + filename_len - suffix_len, ".wav") == 0;
 
 	if (access(filename, R_OK | W_OK) == 0) {
 		flags = O_WRONLY | O_BINARY;
