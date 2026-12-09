@@ -150,7 +150,15 @@ static int rec_open(MSFilter *f, void *arg) {
 		return -1;
 	}
 
-	if (s->size > 0) {
+	if (s->is_wav && s->size == 0) {
+		/* Writes begin after the header, which is finalized when the recorder closes. */
+		if (bctbx_file_seek(s->fp, sizeof(wave_header_t), SEEK_SET) == BCTBX_VFS_ERROR) {
+			ms_error("Could not reserve space for the WAV header.");
+			bctbx_file_close(s->fp);
+			s->fp = NULL;
+			return -1;
+		}
+	} else if (s->size > 0) {
 		if ((fsize = bctbx_file_size(s->fp)) != BCTBX_VFS_ERROR) {
 			if (bctbx_file_seek(s->fp, (off_t)fsize, SEEK_SET) == BCTBX_VFS_ERROR) {
 				int err = errno;
@@ -189,7 +197,7 @@ static int rec_stop(MSFilter *f, BCTBX_UNUSED(void *arg)) {
 static void write_wav_header(bctbx_vfs_file_t *fp, int rate, int nchannels, int size) {
 	wave_header_t header;
 	memcpy(&header.riff_chunk.riff, "RIFF", 4);
-	header.riff_chunk.len = le_uint32(size + 32);
+	header.riff_chunk.len = le_uint32(size + sizeof(header) - 8);
 	memcpy(&header.riff_chunk.wave, "WAVE", 4);
 
 	memcpy(&header.format_chunk.fmt, "fmt ", 4);

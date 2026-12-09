@@ -578,6 +578,85 @@ static void recorder_file_format_follows_filename_suffix(void) {
 	ms_filter_destroy(recorder);
 }
 
+static uint32_t recorder_read_le32(const uint8_t *bytes) {
+	return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+static void recorder_queue_pcm(MSFilter *recorder, uint8_t byte) {
+	mblk_t *frame = allocb(64, 0);
+	memset(frame->b_wptr, byte, 64);
+	frame->b_wptr += 64;
+	ms_queue_put(recorder->inputs[0], frame);
+	ms_filter_process(recorder);
+}
+
+static void recorder_preserves_samples(bool_t wave, bool_t explicit_close) {
+	char *filename = ms_tester_get_random_filename("file-recorder.wav-path-", wave ? ".wav" : ".pcm");
+	char *path = bc_tester_file(filename);
+	MSFilter *player = ms_factory_create_filter(msFactory, MS_FILE_PLAYER_ID);
+	MSFilter *recorder = ms_factory_create_filter(msFactory, MS_FILE_REC_ID);
+	bool_t linked = FALSE;
+
+	unlink(path);
+	if (!BC_ASSERT_PTR_NOT_NULL(player) || !BC_ASSERT_PTR_NOT_NULL(recorder)) goto end;
+	linked = ms_filter_link(player, 0, recorder, 0) == 0;
+	if (!BC_ASSERT_TRUE(linked)) goto end;
+	if (!BC_ASSERT_TRUE(ms_filter_call_method(recorder, MS_FILE_REC_OPEN, path) == 0)) goto end;
+	if (!BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_START) == 0)) goto end;
+	recorder_queue_pcm(recorder, 0x12);
+	BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_STOP) == 0);
+	recorder_queue_pcm(recorder, 0xff);
+	BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_START) == 0);
+	recorder_queue_pcm(recorder, 0x34);
+	if (explicit_close) BC_ASSERT_TRUE(ms_filter_call_method_noarg(recorder, MS_FILE_REC_CLOSE) == 0);
+
+	ms_filter_unlink(player, 0, recorder, 0);
+	linked = FALSE;
+	ms_filter_destroy(recorder);
+	recorder = NULL;
+
+	bctbx_vfs_file_t *file = bctbx_file_open(bctbx_vfs_get_default(), path, "r");
+	if (BC_ASSERT_PTR_NOT_NULL(file)) {
+		const size_t header_size = wave ? 44 : 0;
+		uint8_t data[44 + 128];
+		uint8_t expected[128];
+		memset(expected, 0x12, 64);
+		memset(expected + 64, 0x34, 64);
+		BC_ASSERT_TRUE(bctbx_file_size(file) == (ssize_t)(header_size + sizeof(expected)));
+		if (BC_ASSERT_TRUE(bctbx_file_read2(file, data, header_size + sizeof(expected)) ==
+		                   (ssize_t)(header_size + sizeof(expected)))) {
+			if (wave) {
+				BC_ASSERT_TRUE(memcmp(data, "RIFF", 4) == 0);
+				BC_ASSERT_TRUE(memcmp(data + 8, "WAVE", 4) == 0);
+				BC_ASSERT_TRUE(memcmp(data + 36, "data", 4) == 0);
+				BC_ASSERT_TRUE(recorder_read_le32(data + 4) == header_size + sizeof(expected) - 8);
+				BC_ASSERT_TRUE(recorder_read_le32(data + 40) == sizeof(expected));
+			}
+			BC_ASSERT_TRUE(memcmp(data + header_size, expected, sizeof(expected)) == 0);
+		}
+		bctbx_file_close(file);
+	}
+end:
+	if (linked) ms_filter_unlink(player, 0, recorder, 0);
+	if (recorder) ms_filter_destroy(recorder);
+	if (player) ms_filter_destroy(player);
+	unlink(path);
+	bctbx_free(path);
+	bctbx_free(filename);
+}
+
+static void recorder_finalizes_riff_on_close(void) {
+	recorder_preserves_samples(TRUE, TRUE);
+}
+
+static void recorder_finalizes_riff_on_destroy(void) {
+	recorder_preserves_samples(TRUE, FALSE);
+}
+
+static void recorder_raw_pcm_unchanged(void) {
+	recorder_preserves_samples(FALSE, TRUE);
+}
+
 #define SOUND_TEST_1 "sounds/hello8000.wav"
 #define SOUND_TEST_2 "sounds/arpeggio_8000_mono.wav"
 #define RECORD_SOUND "mixed_file-"
@@ -752,6 +831,9 @@ test_t basic_audio_tests[] = {TEST_ONE_TAG("silence detection 48000", silence_de
                               TEST_NO_TAG("dtmfgen-filerec-fileplay-tonedet", dtmfgen_filerec_fileplay_tonedet),
                               TEST_NO_TAG("Recorder file format follows filename suffix",
                                           recorder_file_format_follows_filename_suffix),
+                              TEST_NO_TAG("Recorder finalizes RIFF on close", recorder_finalizes_riff_on_close),
+                              TEST_NO_TAG("Recorder finalizes RIFF on destroy", recorder_finalizes_riff_on_destroy),
+                              TEST_NO_TAG("Recorder raw PCM unchanged", recorder_raw_pcm_unchanged),
                               TEST_NO_TAG("Mix two mono files into one stereo file", two_mono_into_one_stereo),
                               TEST_NO_TAG("Mix two mono files into one stereo file with unsynchronized inputs",
                                           two_mono_into_one_stereo_with_unsynchronized_inputs),
